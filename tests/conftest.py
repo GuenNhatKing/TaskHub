@@ -7,4 +7,5 @@ pytest_plugins = [
     "tests.fixture.db_session_factory",
     "tests.fixture.other_user",
     "tests.fixture.fake_redis",
+    "tests.fixture.mock_arq_pool",
 ]
