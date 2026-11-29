@@ -1,11 +1,14 @@
 import uuid
 from typing import Annotated
 
+from arq import ArqRedis, create_pool
+from arq.connections import RedisSettings
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from taskhub.core.config import settings
 from taskhub.core.redis import get_redis
 from taskhub.core.security import decode_access_token
 from taskhub.exceptions.auth_ex import InvalidTokenException
@@ -76,17 +79,25 @@ def get_project_service(
     return ProjectService(db=db, workspace_service=workspace_service)
 
 
+async def get_arq_pool() -> ArqRedis:
+    return await create_pool(RedisSettings.from_dsn(settings.REDIS_URL))
+
+
 def get_task_service(
     db: Annotated[AsyncSession, Depends(get_db)],
     project_service: Annotated[ProjectService, Depends(get_project_service)],
     workspace_service: Annotated[WorkspaceService, Depends(get_workspace_service)],
     redis: Annotated[Redis, Depends(get_redis)],
+    user_service: Annotated[UserService, Depends(get_user_service)],
+    arq_pool: Annotated[ArqRedis, Depends(get_arq_pool)],
 ) -> TaskService:
     return TaskService(
         db=db,
         project_service=project_service,
         workspace_service=workspace_service,
         redis=redis,
+        user_service=user_service,
+        arq_pool=arq_pool,
     )
 
 
