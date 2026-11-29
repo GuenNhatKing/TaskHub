@@ -4,6 +4,7 @@ import logging
 import uuid
 from datetime import UTC, datetime
 
+from arq import ArqRedis
 from redis import RedisError
 from redis.asyncio import Redis
 from sqlalchemy.exc import SQLAlchemyError
@@ -22,7 +23,6 @@ from taskhub.exceptions.bad_request_ex import BadRequestException
 from taskhub.models import Task, User
 from taskhub.models.project import Project
 from taskhub.models.workspace_member import WorkspaceMember
-from taskhub.repos.base import Page
 from taskhub.repos.task import TaskRepository
 from taskhub.repos.workspace_member import WorkspaceMemberRepository
 from taskhub.schemas.task import (
@@ -32,6 +32,7 @@ from taskhub.schemas.task import (
     TaskUpdateRequest,
 )
 from taskhub.services.project_service import ProjectService
+from taskhub.services.user_service import UserService
 from taskhub.services.workspace_service import WorkspaceService
 
 logger = logging.getLogger(__name__)
@@ -43,14 +44,18 @@ class TaskService:
         db: AsyncSession,
         project_service: ProjectService,
         workspace_service: WorkspaceService,
+        user_service: UserService,
         redis: Redis,
+        arq_pool: ArqRedis,
     ):
         self.db = db
         self.task_repository = TaskRepository(db)
         self.workspace_member_repository = WorkspaceMemberRepository(db)
         self.project_service = project_service
         self.workspace_service = workspace_service
+        self.user_service = user_service
         self.redis = redis
+        self.arq_pool = arq_pool
 
     @staticmethod
     def _build_tasks_cache_key(
@@ -78,9 +83,40 @@ class TaskService:
         return f"tasks:project:{project_id}:{params_hash}"
 
     async def _invalidate_project_tasks_cache(self, project_id: uuid.UUID) -> None:
-        if self.redis is None:
-            return
         await delete_keys_by_pattern(self.redis, f"tasks:project:{project_id}:*")
+
+    async def _enqueue_task_assigned_email(
+        self,
+        *,
+        task: Task,
+        project_name: str,
+        old_assignee_id: uuid.UUID | None,
+        current_user_id: uuid.UUID,
+        assigner_name: str,
+    ) -> None:
+        if (
+            task.assignee_id is None
+            or task.assignee_id == old_assignee_id
+            or task.assignee_id == current_user_id
+        ):
+            return
+
+        try:
+            assignee = await self.user_service.get_user(task.assignee_id)
+            await self.arq_pool.enqueue_job(
+                "send_task_assigned_email_job",
+                to_email=assignee.email,
+                assignee_name=assignee.full_name,
+                assigner_name=assigner_name,
+                task_title=task.title,
+                project_name=project_name,
+                due_date=task.due_date,
+            )
+        except RedisError:
+            logger.exception(
+                "Không thể đẩy job gửi email thông báo giao task %s vào Redis",
+                task.id,
+            )
 
     async def get_task_context(
         self,
@@ -163,6 +199,11 @@ class TaskService:
             assignee_id=create_request.assignee_id,
         )
 
+        # Lấy sẵn dữ liệu trước khi commit để tránh object bị expire sau commit
+        project_name = project.name
+        assigner_name = current_user.full_name
+        current_user_id = current_user.id
+
         task_dict = {
             "project_id": project.id,
             "assignee_id": create_request.assignee_id,
@@ -170,7 +211,7 @@ class TaskService:
             "description": create_request.description,
             "priority": create_request.priority,
             "due_date": create_request.due_date,
-            "created_by": current_user.id,
+            "created_by": current_user_id,
         }
 
         try:
@@ -181,8 +222,16 @@ class TaskService:
             await self.db.rollback()
             raise
 
-        # Invalidate cache sau khi tạo task thành công
         await self._invalidate_project_tasks_cache(project_id)
+
+        await self._enqueue_task_assigned_email(
+            task=task,
+            project_name=project_name,
+            old_assignee_id=None,
+            current_user_id=current_user_id,
+            assigner_name=assigner_name,
+        )
+
         return task
 
     async def get_project_tasks(
@@ -285,7 +334,6 @@ class TaskService:
         )
         self.project_service.ensure_project_active(project)
 
-        # Có thể chấp nhận None -> ví dụ gỡ asignee
         update_dict = update_request.model_dump(exclude_unset=True)
         if not update_dict:
             return task
@@ -293,11 +341,17 @@ class TaskService:
         if "due_date" in update_dict:
             self.validate_due_date(update_dict["due_date"])
 
-        if "assignee_id" in update_dict:
+        if "assignee_id" in update_dict and update_dict["assignee_id"] is not None:
             await self.validate_assignee_in_workspace(
                 workspace_id=project.workspace_id,
                 assignee_id=update_dict["assignee_id"],
             )
+
+        # Lấy sẵn dữ liệu trước khi commit
+        old_assignee_id = task.assignee_id
+        project_name = project.name
+        assigner_name = current_user.full_name
+        current_user_id = current_user.id
 
         task = await self.task_repository.update(task, update_dict)
 
@@ -308,9 +362,15 @@ class TaskService:
             await self.db.rollback()
             raise
 
-        # Invalidate cache sau khi cập nhật task thành công
         await self._invalidate_project_tasks_cache(task.project_id)
 
+        await self._enqueue_task_assigned_email(
+            task=task,
+            project_name=project_name,
+            old_assignee_id=old_assignee_id,
+            current_user_id=current_user_id,
+            assigner_name=assigner_name,
+        )
         return task
 
     async def delete_task(
