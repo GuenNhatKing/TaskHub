@@ -1,0 +1,40 @@
+# 1. File môi trường & Bảo mật (Tránh lộ JWT_SECRET_KEY, DB password...)
+.env
+.env.*
+!.env.example
+
+# 2. Môi trường ảo Python & Cache của uv
+.venv/
+venv/
+env/
+.uv/
+
+# 3. Git & Cấu hình repo
+.git/
+.gitignore
+.gitattributes
+.github/
+
+# 4. Thư mục test & Cache Python
+tests/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+
+# 5. File Docker & Tài liệu không cần thiết để chạy app
+Dockerfile
+docker-compose*.yml
+.dockerignore
+README.md
+docs/
+
+# 6. File hệ điều hành & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
