@@ -33,3 +33,4 @@ COMMENT_CONTENT_LENGTH = 1000
 
 # Thời gian tồn tại của dữ liệu trong bộ nhớ đệm
 TASKS_CACHE_TTL_SECONDS = 300  # 5 phút
+INITIAL_TASKS_CACHE_VERSION = 1

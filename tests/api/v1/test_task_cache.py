@@ -23,6 +23,7 @@ async def test_get_project_tasks_cache_hit_and_miss(
     headers = await get_auth_headers(api_client, active_user)
     ws = await _create_sample_workspace(api_client, headers)
     project = await _create_sample_project(api_client, headers, ws["id"])
+    # _create_sample_task gọi POST -> version tăng lên 1
     await _create_sample_task(api_client, headers, project["id"], "Task 1")
 
     url = f"{PROJECTS_URL}/{project['id']}/tasks"
@@ -30,11 +31,6 @@ async def test_get_project_tasks_cache_hit_and_miss(
     db_call_count = 0
     original_get_by_project_id = TaskRepository.get_by_project_id
 
-    # monkeypatch là fixture của pytest giúp tráo tạm thời một hàm/thuộc tính trong lúc chạy test
-    # và tự động khôi phục lại hàm gốc khi test kết thúc. Ở đây, spy_get_by_project_id bọc
-    # lấy TaskRepository.get_by_project_id thật để tăng biến đếm db_call_count += 1
-    # mỗi lần gọi db, sau đó vẫn gọi original_get_by_project_id để trả về dữ liệu thật.
-    # Nhờ đó ta chứng minh được lần gọi thứ 2 không hề chạy xuống DB.
     async def spy_get_by_project_id(self, *args, **kwargs):
         nonlocal db_call_count
         db_call_count += 1
@@ -42,12 +38,14 @@ async def test_get_project_tasks_cache_hit_and_miss(
 
     monkeypatch.setattr(TaskRepository, "get_by_project_id", spy_get_by_project_id)
 
-    # Lần 1 (Cache Miss): Query DB và lưu vào Redis kèm TTL
+    # Lần 1 (Cache Miss): Query DB và lưu vào Redis ở version v1 kèm TTL
     res1 = await api_client.get(url, headers=headers)
     assert res1.status_code == 200
     assert db_call_count == 1
 
-    keys = [k async for k in fake_redis.scan_iter(f"tasks:project:{project['id']}:*")]
+    keys = [
+        k async for k in fake_redis.scan_iter(f"tasks:project:{project['id']}:v1:*")
+    ]
     assert len(keys) == 1
     assert await fake_redis.ttl(keys[0]) > 0
 
@@ -63,7 +61,7 @@ async def test_get_project_tasks_cache_distinct_keys_by_filters(
     active_user,
     fake_redis,
 ):
-    """Các bộ lọc/trang khác nhau sinh ra các cache key riêng biệt trong Redis."""
+    """Các bộ lọc/trang khác nhau sinh ra các cache key riêng biệt trong cùng version."""
     headers = await get_auth_headers(api_client, active_user)
     ws = await _create_sample_workspace(api_client, headers)
     project = await _create_sample_project(api_client, headers, ws["id"])
@@ -72,7 +70,7 @@ async def test_get_project_tasks_cache_distinct_keys_by_filters(
     )
 
     url = f"{PROJECTS_URL}/{project['id']}/tasks"
-    pattern = f"tasks:project:{project['id']}:*"
+    pattern = f"tasks:project:{project['id']}:v1:*"
 
     await api_client.get(url, headers=headers)
     await api_client.get(url, headers=headers, params={"priority": Priority.HIGH.value})
@@ -87,29 +85,50 @@ async def test_cache_invalidated_on_create_task(
     active_user,
     fake_redis,
 ):
-    """Tạo task mới -> xóa cache cũ và lần GET tiếp theo trả về đủ task mới."""
+    """Tạo task mới -> tăng version key và lần GET tiếp theo nạp cache ở version mới."""
     headers = await get_auth_headers(api_client, active_user)
     ws = await _create_sample_workspace(api_client, headers)
     project = await _create_sample_project(api_client, headers, ws["id"])
     await _create_sample_task(api_client, headers, project["id"], "Task 1")
 
     list_url = f"{PROJECTS_URL}/{project['id']}/tasks"
-    pattern = f"tasks:project:{project['id']}:*"
+    version_key = f"tasks:project:{project['id']}:version"
 
-    # Nạp cache (1 task)
+    # Nạp cache ban đầu (sau 1 lần POST nên đang ở v1, 1 task)
     res_before = await api_client.get(list_url, headers=headers)
     assert res_before.json()["total"] == 1
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 1
+    assert await fake_redis.get(version_key) == "1"
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v1:*"
+                )
+            ]
+        )
+        == 1
+    )
 
-    # Tạo thêm task mới -> cache bị xóa
+    # Tạo thêm task mới -> version tăng lên 2
     await _create_sample_task(api_client, headers, project["id"], "Task 2")
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 0
+    assert await fake_redis.get(version_key) == "2"
 
-    # Gọi lại GET -> nạp lại cache mới với 2 task
+    # Gọi lại GET -> cache miss ở v2, query DB và nạp cache mới với 2 task
     res_after = await api_client.get(list_url, headers=headers)
     assert res_after.status_code == 200
     assert res_after.json()["total"] == 2
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 1
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v2:*"
+                )
+            ]
+        )
+        == 1
+    )
 
 
 async def test_cache_invalidated_on_update_task(
@@ -118,7 +137,7 @@ async def test_cache_invalidated_on_update_task(
     other_user,
     fake_redis,
 ):
-    """Cập nhật task (PATCH, /assign, /status) -> xóa cache cũ và cập nhật dữ liệu mới."""
+    """Cập nhật task (PATCH, /assign, /status) -> tăng version key qua từng bước."""
     headers = await get_auth_headers(api_client, active_user)
     ws = await _create_sample_workspace(api_client, headers)
     project = await _create_sample_project(api_client, headers, ws["id"])
@@ -134,11 +153,21 @@ async def test_cache_invalidated_on_update_task(
     )
 
     list_url = f"{PROJECTS_URL}/{project['id']}/tasks"
-    pattern = f"tasks:project:{project['id']}:*"
+    version_key = f"tasks:project:{project['id']}:version"
 
-    # Cập nhật qua PATCH /tasks/{task_id}
+    # 1. Cập nhật qua PATCH /tasks/{task_id} (v1 -> v2)
     await api_client.get(list_url, headers=headers)
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 1
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v1:*"
+                )
+            ]
+        )
+        == 1
+    )
 
     patch_res = await api_client.patch(
         f"{TASKS_URL}/{task['id']}",
@@ -146,11 +175,21 @@ async def test_cache_invalidated_on_update_task(
         json={"title": "New Title", "priority": Priority.HIGH.value},
     )
     assert patch_res.status_code == 200
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 0
+    assert await fake_redis.get(version_key) == "2"
 
-    # Cập nhật qua PATCH /tasks/{task_id}/assign
+    # 2. Cập nhật qua PATCH /tasks/{task_id}/assign (v2 -> v3)
     await api_client.get(list_url, headers=headers)
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 1
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v2:*"
+                )
+            ]
+        )
+        == 1
+    )
 
     assign_res = await api_client.patch(
         f"{TASKS_URL}/{task['id']}/assign",
@@ -158,11 +197,21 @@ async def test_cache_invalidated_on_update_task(
         json={"assignee_id": str(other_user["id"])},
     )
     assert assign_res.status_code == 200
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 0
+    assert await fake_redis.get(version_key) == "3"
 
-    # Cập nhật qua PATCH /tasks/{task_id}/status
+    # 3. Cập nhật qua PATCH /tasks/{task_id}/status (v3 -> v4)
     await api_client.get(list_url, headers=headers)
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 1
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v3:*"
+                )
+            ]
+        )
+        == 1
+    )
 
     status_res = await api_client.patch(
         f"{TASKS_URL}/{task['id']}/status",
@@ -170,15 +219,26 @@ async def test_cache_invalidated_on_update_task(
         json={"status": TaskStatus.DONE.value},
     )
     assert status_res.status_code == 200
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 0
+    assert await fake_redis.get(version_key) == "4"
 
-    # Kiểm tra dữ liệu trả về sau khi nạp lại cache khớp với các thay đổi
+    # Kiểm tra dữ liệu trả về ở v4 khớp với toàn bộ thay đổi
     res_after = await api_client.get(list_url, headers=headers)
     item = res_after.json()["items"][0]
     assert item["title"] == "New Title"
     assert item["priority"] == Priority.HIGH
     assert item["assignee_id"] == str(other_user["id"])
     assert item["status"] == TaskStatus.DONE
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v4:*"
+                )
+            ]
+        )
+        == 1
+    )
 
 
 async def test_cache_invalidated_on_delete_task(
@@ -186,31 +246,53 @@ async def test_cache_invalidated_on_delete_task(
     active_user,
     fake_redis,
 ):
-    """Xóa task -> xóa cache cũ và lần GET tiếp theo không còn task đã xóa."""
+    """Xóa task -> tăng version key và lần GET tiếp theo không còn task đã xóa."""
     headers = await get_auth_headers(api_client, active_user)
     ws = await _create_sample_workspace(api_client, headers)
     project = await _create_sample_project(api_client, headers, ws["id"])
+    # Tạo 2 task mẫu -> version tăng 2 lần (lên v2)
     t1 = await _create_sample_task(api_client, headers, project["id"], "Task 1")
     t2 = await _create_sample_task(api_client, headers, project["id"], "Task 2")
 
     list_url = f"{PROJECTS_URL}/{project['id']}/tasks"
-    pattern = f"tasks:project:{project['id']}:*"
+    version_key = f"tasks:project:{project['id']}:version"
 
-    # Nạp cache (2 task)
+    # Nạp cache (v2, 2 task)
     res_before = await api_client.get(list_url, headers=headers)
     assert res_before.json()["total"] == 2
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 1
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v2:*"
+                )
+            ]
+        )
+        == 1
+    )
 
-    # Xóa t1 -> cache bị xóa
+    # Xóa t1 -> version tăng lên 3
     del_res = await api_client.delete(f"{TASKS_URL}/{t1['id']}", headers=headers)
     assert del_res.status_code == 204
-    assert len([k async for k in fake_redis.scan_iter(pattern)]) == 0
+    assert await fake_redis.get(version_key) == "3"
 
-    # Gọi lại GET -> chỉ còn t2
+    # Gọi lại GET -> nạp cache ở v3 chỉ còn t2
     res_after = await api_client.get(list_url, headers=headers)
     assert res_after.status_code == 200
     assert res_after.json()["total"] == 1
     assert res_after.json()["items"][0]["id"] == t2["id"]
+    assert (
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v3:*"
+                )
+            ]
+        )
+        == 1
+    )
 
 
 async def test_cache_invalidation_isolated_between_projects(
@@ -218,34 +300,37 @@ async def test_cache_invalidation_isolated_between_projects(
     active_user,
     fake_redis,
 ):
-    """Thay đổi task ở Project 1 không làm mất cache của Project 2."""
+    """Thay đổi task ở Project 1 chỉ tăng version của Project 1, không ảnh hưởng Project 2."""
     headers = await get_auth_headers(api_client, active_user)
     ws = await _create_sample_workspace(api_client, headers)
     p1 = await _create_sample_project(api_client, headers, ws["id"], "Project 1")
     p2 = await _create_sample_project(api_client, headers, ws["id"], "Project 2")
 
+    # Tạo 1 task ở mỗi project -> cả 2 đều đang ở v1
     await _create_sample_task(api_client, headers, p1["id"], "Task P1")
     await _create_sample_task(api_client, headers, p2["id"], "Task P2")
 
-    # Nạp cache cho cả 2 project
+    # Nạp cache cho cả 2 project (đều ở v1)
     await api_client.get(f"{PROJECTS_URL}/{p1['id']}/tasks", headers=headers)
     await api_client.get(f"{PROJECTS_URL}/{p2['id']}/tasks", headers=headers)
 
     assert (
-        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p1['id']}:*")]) == 1
+        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p1['id']}:v1:*")])
+        == 1
     )
     assert (
-        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p2['id']}:*")]) == 1
+        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p2['id']}:v1:*")])
+        == 1
     )
 
-    # Thêm task mới vào p1 -> chỉ cache của p1 bị xóa, cache của p2 vẫn giữ nguyên
+    # Thêm task mới vào p1 -> chỉ version của p1 tăng lên 2, p2 vẫn giữ nguyên ở 1
     await _create_sample_task(api_client, headers, p1["id"], "Another Task P1")
 
+    assert await fake_redis.get(f"tasks:project:{p1['id']}:version") == "2"
+    assert await fake_redis.get(f"tasks:project:{p2['id']}:version") == "1"
     assert (
-        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p1['id']}:*")]) == 0
-    )
-    assert (
-        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p2['id']}:*")]) == 1
+        len([k async for k in fake_redis.scan_iter(f"tasks:project:{p2['id']}:v1:*")])
+        == 1
     )
 
 
@@ -263,11 +348,18 @@ async def test_cache_hit_still_enforces_workspace_permission(
 
     list_url = f"{PROJECTS_URL}/{project['id']}/tasks"
 
-    # Owner nạp cache
+    # Owner nạp cache ở v1
     res_owner = await api_client.get(list_url, headers=owner_headers)
     assert res_owner.status_code == 200
     assert (
-        len([k async for k in fake_redis.scan_iter(f"tasks:project:{project['id']}:*")])
+        len(
+            [
+                k
+                async for k in fake_redis.scan_iter(
+                    f"tasks:project:{project['id']}:v1:*"
+                )
+            ]
+        )
         == 1
     )
 
@@ -290,17 +382,13 @@ async def test_redis_down_fallback_on_read_and_write(
     broken_redis = AsyncMock()
     broken_redis.get.side_effect = RedisError("Connection refused")
     broken_redis.set.side_effect = RedisError("Connection refused")
+    broken_redis.incr.side_effect = RedisError("Connection refused")
 
-    async def broken_scan_iter(*args, **kwargs):
-        raise RedisError("Connection refused")
-        yield
-
-    broken_redis.scan_iter = broken_scan_iter
     previous_override = app.dependency_overrides.get(get_redis)
     app.dependency_overrides[get_redis] = lambda: broken_redis
 
     try:
-        # GET fallback về DB
+        # GET fallback về DB khi get version & get cache đều lỗi
         get_res = await api_client.get(
             f"{PROJECTS_URL}/{project['id']}/tasks",
             headers=headers,
@@ -308,7 +396,7 @@ async def test_redis_down_fallback_on_read_and_write(
         assert get_res.status_code == 200
         assert get_res.json()["total"] == 1
 
-        # POST, PATCH, DELETE không bị crash khi invalidate Redis lỗi
+        # POST, PATCH, DELETE không bị crash khi incr version lỗi
         create_res = await api_client.post(
             f"{PROJECTS_URL}/{project['id']}/tasks",
             headers=headers,
