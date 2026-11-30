@@ -1,18 +1,21 @@
 # Stage 1: Builder - Cài đặt dependencies
-FROM python:3.14-slim AS builder
+FROM python:3.14.10-slim AS builder
 WORKDIR /app
 
 # Thêm /root/.local/bin vào đầu danh sách PATH hiện tại
 ENV PATH="/root/.local/bin:$PATH"
 
+# Lấy trực tiếp binary uv phiên bản cố định 0.13.10
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /uvx /bin/
+
 # Copy mã nguồn
-COPY . .
-
-# Cài curl
-RUN apt-get update && apt-get install -y --no-install-recommends curl
-
-# Cài uv
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+COPY src ./src
+COPY alembic ./alembic
+COPY alembic.ini ./
+COPY .python-version .python-version
+COPY pyproject.toml pyproject.toml
+COPY uv.lock uv.lock
+COPY README.md README.md
 
 # Cài đặt các thư viện
 RUN uv sync --frozen --no-dev
@@ -32,7 +35,10 @@ RUN groupadd --gid 1000 appgroup && \
     useradd --uid 1000 --gid appgroup --shell /bin/bash --create-home appuser
 
 # Chép mã nguồn và thư viện từ giai đoạn Build
-COPY --from=builder --chown=appuser:appgroup /app /app
+COPY --from=builder --chown=appuser:appgroup /app/.venv /app/.venv
+COPY --from=builder --chown=appuser:appgroup /app/src /app/src
+COPY --from=builder --chown=appuser:appgroup /app/alembic /app/alembic
+COPY --from=builder --chown=appuser:appgroup /app/alembic.ini /app/alembic.ini
 
 # Chuyển sang người dùng appuser
 USER appuser
