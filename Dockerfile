@@ -1,15 +1,12 @@
 # Stage 1: Builder - Cài đặt dependencies
-FROM python:3.14-slim AS builder
+FROM python:3.14.10-slim AS builder
 WORKDIR /app
 
 # Thêm /root/.local/bin vào đầu danh sách PATH hiện tại
 ENV PATH="/root/.local/bin:$PATH"
 
-# Cài curl
-RUN apt-get update && apt-get install -y --no-install-recommends curl
-
-# Cài uv
-RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+# Lấy trực tiếp binary uv phiên bản cố định 0.13.10
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /uvx /bin/
 
 # Copy mã nguồn
 COPY src ./src
