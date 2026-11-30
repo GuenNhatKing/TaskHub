@@ -30,7 +30,6 @@ htmlcov/
 Dockerfile
 docker-compose*.yml
 .dockerignore
-README.md
 docs/
 
 # 6. File hệ điều hành & IDE
