@@ -13,11 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from taskhub.core.constants import (
     DEFAULT_PAGE,
     DEFAULT_PAGE_SIZE,
+    INITIAL_TASKS_CACHE_VERSION,
     TASKS_CACHE_TTL_SECONDS,
 )
 from taskhub.core.enums import Priority, TaskStatus, WorkspaceMemberRole
 from taskhub.core.messages import ErrorMessage
-from taskhub.core.redis import delete_keys_by_pattern
 from taskhub.exceptions import NotFoundException
 from taskhub.exceptions.bad_request_ex import BadRequestException
 from taskhub.models import Task, User
@@ -58,8 +58,23 @@ class TaskService:
         self.arq_pool = arq_pool
 
     @staticmethod
+    def _project_version_key(project_id: uuid.UUID) -> str:
+        return f"tasks:project:{project_id}:version"
+
+    async def _get_project_tasks_version(self, project_id: uuid.UUID) -> int:
+        try:
+            version = await self.redis.get(self._project_version_key(project_id))
+            return int(version) if version is not None else INITIAL_TASKS_CACHE_VERSION
+        except (RedisError, ValueError) as exc:
+            logger.warning(
+                "Lấy cache version thất bại cho project %s: %s", project_id, exc
+            )
+            return 1
+
+    @staticmethod
     def _build_tasks_cache_key(
         project_id: uuid.UUID,
+        version: int,
         status: TaskStatus | None,
         priority: Priority | None,
         assignee_id: uuid.UUID | None,
@@ -80,10 +95,15 @@ class TaskService:
             sort_keys=True,
         )
         params_hash = hashlib.sha256(raw_params.encode()).hexdigest()[:16]
-        return f"tasks:project:{project_id}:{params_hash}"
+        return f"tasks:project:{project_id}:v{version}:{params_hash}"
 
     async def _invalidate_project_tasks_cache(self, project_id: uuid.UUID) -> None:
-        await delete_keys_by_pattern(self.redis, f"tasks:project:{project_id}:*")
+        try:
+            await self.redis.incr(self._project_version_key(project_id))
+        except RedisError as exc:
+            logger.warning(
+                "Tăng cache version thất bại cho project %s: %s", project_id, exc
+            )
 
     async def _enqueue_task_assigned_email(
         self,
@@ -253,8 +273,10 @@ class TaskService:
             workspace_id=project.workspace_id,
         )
 
+        version = await self._get_project_tasks_version(project.id)
         cache_key = self._build_tasks_cache_key(
             project_id=project.id,
+            version=version,
             status=status,
             priority=priority,
             assignee_id=assignee_id,
@@ -264,13 +286,12 @@ class TaskService:
         )
 
         # Kiểm tra Cache Hit
-        if self.redis is not None:
-            try:
-                cached_json = await self.redis.get(cache_key)
-                if cached_json is not None:
-                    return TaskListResponse.model_validate_json(cached_json)
-            except RedisError as exc:
-                logger.warning("Đọc cache Redis thất bại (%s): %s", cache_key, exc)
+        try:
+            cached_json = await self.redis.get(cache_key)
+            if cached_json is not None:
+                return TaskListResponse.model_validate_json(cached_json)
+        except RedisError as exc:
+            logger.warning("Đọc cache Redis thất bại (%s): %s", cache_key, exc)
 
         # Cache Miss -> Query DB
         page_result = await self.task_repository.get_by_project_id(
@@ -291,15 +312,14 @@ class TaskService:
             total_pages=page_result.total_pages,
         )
 
-        if self.redis is not None:
-            try:
-                await self.redis.set(
-                    cache_key,
-                    response_data.model_dump_json(),
-                    ex=TASKS_CACHE_TTL_SECONDS,
-                )
-            except RedisError as exc:
-                logger.warning("Ghi cache Redis thất bại (%s): %s", cache_key, exc)
+        try:
+            await self.redis.set(
+                cache_key,
+                response_data.model_dump_json(),
+                ex=TASKS_CACHE_TTL_SECONDS,
+            )
+        except RedisError as exc:
+            logger.warning("Ghi cache Redis thất bại (%s): %s", cache_key, exc)
 
         return response_data
 
