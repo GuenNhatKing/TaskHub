@@ -11,6 +11,8 @@ redis_client: Redis = from_url(
     settings.REDIS_URL,
     encoding="utf-8",
     decode_responses=True,
+    socket_timeout=1.0,
+    socket_connect_timeout=1.0,
 )
 
 
